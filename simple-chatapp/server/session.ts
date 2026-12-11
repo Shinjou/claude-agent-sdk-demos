@@ -1,17 +1,34 @@
-import type { WSClient } from "./types.js";
+import { v4 as uuidv4 } from "uuid";
+import type { WSClient, TimelineItem, TimelineItemDraft } from "./types.js";
 import { AgentSession } from "./ai-client.js";
 import { chatStore } from "./chat-store.js";
+import { logEvent } from "./event-log.js";
+import { sdkMessageToItems } from "./sdk-events.js";
+import type { LlmCall } from "./llm-proxy.js";
+
+// What Session needs from the agent. AgentSession is the real one.
+export interface AgentLike {
+  sendMessage(content: string): void;
+  getOutputStream(): AsyncIterable<any>;
+  close(): void;
+}
+
+const now = () => new Date().toISOString();
 
 // Session manages a single chat conversation with a long-lived agent
 export class Session {
   public readonly chatId: string;
   private subscribers: Set<WSClient> = new Set();
-  private agentSession: AgentSession;
+  private agentSession: AgentLike;
   private isListening = false;
+  // Sum of the priced model calls made for this chat (see llm-proxy.ts).
+  private sessionCostUsd = 0;
+  // False once a model response arrived that the price table could not price.
+  private sessionCostComplete = true;
 
-  constructor(chatId: string) {
+  constructor(chatId: string, proxyBaseUrl: string, agent?: AgentLike) {
     this.chatId = chatId;
-    this.agentSession = new AgentSession();
+    this.agentSession = agent ?? new AgentSession(chatId, proxyBaseUrl);
   }
 
   // Start listening to agent output (call once)
@@ -31,18 +48,7 @@ export class Session {
 
   // Send a user message to the agent
   sendMessage(content: string) {
-    // Store user message
-    chatStore.addMessage(this.chatId, {
-      role: "user",
-      content,
-    });
-
-    // Broadcast user message to subscribers
-    this.broadcast({
-      type: "user_message",
-      content,
-      chatId: this.chatId,
-    });
+    this.emit({ type: "user_message", id: uuidv4(), timestamp: now(), content });
 
     // Send to agent first (this starts the session if needed)
     this.agentSession.sendMessage(content);
@@ -54,51 +60,70 @@ export class Session {
   }
 
   private handleSDKMessage(message: any) {
-    if (message.type === "assistant") {
-      const content = message.message.content;
+    // The full record: every SDK message, verbatim, whether or not it is shown.
+    logEvent(this.chatId, "sdk", message);
 
-      if (typeof content === "string") {
-        chatStore.addMessage(this.chatId, {
-          role: "assistant",
-          content,
-        });
-        this.broadcast({
-          type: "assistant_message",
-          content,
-          chatId: this.chatId,
-        });
-      } else if (Array.isArray(content)) {
-        for (const block of content) {
-          if (block.type === "text") {
-            chatStore.addMessage(this.chatId, {
-              role: "assistant",
-              content: block.text,
-            });
-            this.broadcast({
-              type: "assistant_message",
-              content: block.text,
-              chatId: this.chatId,
-            });
-          } else if (block.type === "tool_use") {
-            this.broadcast({
-              type: "tool_use",
-              toolName: block.name,
-              toolId: block.id,
-              toolInput: block.input,
-              chatId: this.chatId,
-            });
-          }
-        }
-      }
-    } else if (message.type === "result") {
-      this.broadcast({
+    for (const item of sdkMessageToItems(message, now, uuidv4)) {
+      this.emit(item);
+    }
+
+    if (message?.type === "result") {
+      const sdkTotalCostUsd = typeof message.total_cost_usd === "number" ? message.total_cost_usd : 0;
+      this.emit({
         type: "result",
+        id: uuidv4(),
+        timestamp: now(),
         success: message.subtype === "success",
-        chatId: this.chatId,
-        cost: message.total_cost_usd,
-        duration: message.duration_ms,
+        subtype: String(message.subtype ?? ""),
+        numTurns: message.num_turns ?? 0,
+        durationMs: message.duration_ms ?? 0,
+        durationApiMs: message.duration_api_ms ?? 0,
+        sdkTotalCostUsd,
+        sessionCostUsd: this.sessionCostUsd,
+        sessionCostComplete: this.sessionCostComplete,
+      });
+      // The SDK's own total next to ours, so drift in the price table shows.
+      logEvent(this.chatId, "sdk", {
+        event: "cost_reconciliation",
+        sdkTotalCostUsd,
+        sessionCostUsd: this.sessionCostUsd,
+        deltaUsd: sdkTotalCostUsd - this.sessionCostUsd,
+        sessionCostComplete: this.sessionCostComplete,
       });
     }
+  }
+
+  // A model API call made on this chat's behalf has finished (from the proxy).
+  onLlmCall(call: LlmCall) {
+    if (call.costUsd !== null) {
+      this.sessionCostUsd += call.costUsd;
+    } else if (
+      call.model !== null ||
+      call.usage !== null ||
+      (call.status !== null && call.status >= 200 && call.status < 300 && (call.aborted || call.error !== null))
+    ) {
+      // A model answered (or began to) but the call has no exact price: an
+      // unknown model, or a successful response cut short. Rejected calls and
+      // calls with no usage (count_tokens) cost nothing and don't count here.
+      this.sessionCostComplete = false;
+    }
+    this.emit({
+      type: "llm_call",
+      id: call.callId,
+      timestamp: call.startedAt,
+      seqInChat: call.seqInChat,
+      path: call.path,
+      status: call.status,
+      model: call.model,
+      durationMs: call.durationMs,
+      usage: call.usage,
+      costUsd: call.costUsd,
+      sessionCostUsd: this.sessionCostUsd,
+      sessionCostComplete: this.sessionCostComplete,
+      apiMessageId: call.messageId,
+      aborted: call.aborted,
+      error: call.error,
+    });
   }
 
   subscribe(client: WSClient) {
@@ -114,7 +139,15 @@ export class Session {
     return this.subscribers.size > 0;
   }
 
-  private broadcast(message: any) {
+  // Store a timeline item (so history replays it) and send it to subscribers.
+  private emit(draft: TimelineItemDraft) {
+    const item: TimelineItem = { ...draft, chatId: this.chatId };
+    chatStore.addItem(this.chatId, item);
+    this.broadcast(item);
+  }
+
+  private broadcast(message: TimelineItem) {
+    logEvent(this.chatId, "ws_out", message);
     const messageStr = JSON.stringify(message);
     for (const client of this.subscribers) {
       try {
@@ -129,11 +162,7 @@ export class Session {
   }
 
   private broadcastError(error: string) {
-    this.broadcast({
-      type: "error",
-      error,
-      chatId: this.chatId,
-    });
+    this.emit({ type: "error", id: uuidv4(), timestamp: now(), error });
   }
 
   // Close the session

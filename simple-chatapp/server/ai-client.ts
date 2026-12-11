@@ -1,4 +1,5 @@
 import { query } from "@anthropic-ai/claude-agent-sdk";
+import { logEvent } from "./event-log.js";
 
 const SYSTEM_PROMPT = `You are a helpful AI assistant. You can help users with a wide variety of tasks including:
 - Answering questions
@@ -15,9 +16,9 @@ type UserMessage = {
 };
 
 // Simple async queue - messages go in via push(), come out via async iteration
-class MessageQueue {
+export class MessageQueue {
   private messages: UserMessage[] = [];
-  private waiting: ((msg: UserMessage) => void) | null = null;
+  private waiting: ((msg: UserMessage | null) => void) | null = null;
   private closed = false;
 
   push(content: string) {
@@ -45,15 +46,23 @@ class MessageQueue {
         yield this.messages.shift()!;
       } else {
         // Wait for next message
-        yield await new Promise<UserMessage>((resolve) => {
+        const msg = await new Promise<UserMessage | null>((resolve) => {
           this.waiting = resolve;
         });
+        if (msg === null) return; // closed while waiting
+        yield msg;
       }
     }
   }
 
   close() {
     this.closed = true;
+    // Release an iteration parked waiting for the next message, so the input
+    // stream ends and the agent is not left running.
+    if (this.waiting) {
+      this.waiting(null);
+      this.waiting = null;
+    }
   }
 }
 
@@ -61,25 +70,42 @@ export class AgentSession {
   private queue = new MessageQueue();
   private outputIterator: AsyncIterator<any> | null = null;
 
-  constructor() {
+  constructor(chatId: string, proxyBaseUrl: string) {
+    // Starting the query spawns Claude Code, which makes real (billable) model
+    // calls straight away. Tests must inject a stand-in instead.
+    if (process.env.NODE_TEST_CONTEXT) {
+      throw new Error("AgentSession must not be constructed under the test runner: it starts the real agent");
+    }
+
+    const options = {
+      maxTurns: 100,
+      model: "opus",
+      allowedTools: [
+        "Bash",
+        "Read",
+        "Write",
+        "Edit",
+        "Glob",
+        "Grep",
+        "WebSearch",
+        "WebFetch",
+      ],
+      systemPrompt: SYSTEM_PROMPT,
+    };
+    // Route the subprocess's model calls through our recording proxy.
+    const baseUrl = `${proxyBaseUrl}/llm/${chatId}`;
+    logEvent(chatId, "sdk", {
+      event: "query_options",
+      options: { ...options, env: { ANTHROPIC_BASE_URL: baseUrl } },
+    });
+
     // Start the query immediately with the queue as input
     // Cast to any - SDK accepts simpler message format at runtime
     this.outputIterator = query({
       prompt: this.queue as any,
       options: {
-        maxTurns: 100,
-        model: "opus",
-        allowedTools: [
-          "Bash",
-          "Read",
-          "Write",
-          "Edit",
-          "Glob",
-          "Grep",
-          "WebSearch",
-          "WebFetch",
-        ],
-        systemPrompt: SYSTEM_PROMPT,
+        ...options,
+        env: { ...process.env, ANTHROPIC_BASE_URL: baseUrl },
       },
     })[Symbol.asyncIterator]();
   }
@@ -103,5 +129,7 @@ export class AgentSession {
 
   close() {
     this.queue.close();
+    // Stop the agent's output stream too, so a deleted chat stops making calls.
+    void this.outputIterator?.return?.()?.catch?.(() => {});
   }
 }

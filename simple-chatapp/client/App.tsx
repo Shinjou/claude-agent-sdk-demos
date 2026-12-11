@@ -1,22 +1,15 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import useWebSocket, { ReadyState } from "react-use-websocket";
 import { ChatList } from "./components/ChatList";
 import { ChatWindow } from "./components/ChatWindow";
+import type { TimelineItem } from "../server/types";
+import { addItem, sortItems, isForChat } from "./timeline";
 
 interface Chat {
   id: string;
   title: string;
   createdAt: string;
   updatedAt: string;
-}
-
-interface Message {
-  id: string;
-  role: "user" | "assistant" | "tool_use";
-  content: string;
-  timestamp: string;
-  toolName?: string;
-  toolInput?: Record<string, any>;
 }
 
 // Use relative URLs - Vite will proxy to the backend
@@ -26,81 +19,54 @@ const WS_URL = `ws://${window.location.hostname}:3001/ws`;
 export default function App() {
   const [chats, setChats] = useState<Chat[]>([]);
   const [selectedChatId, setSelectedChatId] = useState<string | null>(null);
-  const [messages, setMessages] = useState<Message[]>([]);
+  const [messages, setMessages] = useState<TimelineItem[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+  // The WebSocket handler outlives renders; it reads the current chat from here.
+  const selectedChatIdRef = useRef<string | null>(null);
 
   // Handle WebSocket messages
   const handleWSMessage = useCallback((message: any) => {
-    switch (message.type) {
-      case "connected":
-        console.log("Connected to server");
-        break;
+    if (message.type === "connected") {
+      console.log("Connected to server");
+      return;
+    }
+    // We stay subscribed to chats opened earlier; show only the current one.
+    if (!isForChat(message, selectedChatIdRef.current)) return;
 
-      case "history":
-        setMessages(message.messages || []);
-        break;
+    if (message.type === "history") {
+      setMessages(sortItems(message.messages || []));
+      return;
+    }
 
-      case "user_message":
-        // User message already added locally
-        break;
+    // Everything else is a timeline row, stamped and identified by the server.
+    setMessages((prev) => addItem(prev, message as TimelineItem));
 
-      case "assistant_message":
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: crypto.randomUUID(),
-            role: "assistant",
-            content: message.content,
-            timestamp: new Date().toISOString(),
-          },
-        ]);
-        setIsLoading(false);
-        break;
-
-      case "tool_use":
-        // Add tool use to messages array so it persists
-        // Alternative: To show tool uses only while pending, store them in a
-        // separate `pendingToolUses` state and clear it on "assistant_message" or "result"
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: message.toolId,
-            role: "tool_use",
-            content: "",
-            timestamp: new Date().toISOString(),
-            toolName: message.toolName,
-            toolInput: message.toolInput,
-          },
-        ]);
-        break;
-
-      case "result":
-        setIsLoading(false);
-        // Refresh chat list to get updated titles
-        fetchChats();
-        break;
-
-      case "error":
-        console.error("Server error:", message.error);
-        setIsLoading(false);
-        break;
+    if (message.type === "result") {
+      setIsLoading(false);
+      // Refresh chat list to get updated titles
+      fetchChats();
+    } else if (message.type === "error") {
+      console.error("Server error:", message.error);
+      setIsLoading(false);
     }
   }, []);
 
-  const { sendJsonMessage, readyState, lastJsonMessage } = useWebSocket(WS_URL, {
+  // onMessage sees every message; lastJsonMessage would drop all but the last
+  // when several arrive between renders.
+  const { sendJsonMessage, readyState } = useWebSocket(WS_URL, {
+    onMessage: (event) => {
+      try {
+        handleWSMessage(JSON.parse(event.data));
+      } catch (error) {
+        console.error("Bad WebSocket message:", error);
+      }
+    },
     shouldReconnect: () => true,
     reconnectAttempts: 10,
     reconnectInterval: 3000,
   });
 
   const isConnected = readyState === ReadyState.OPEN;
-
-  // Handle incoming WebSocket messages
-  useEffect(() => {
-    if (lastJsonMessage) {
-      handleWSMessage(lastJsonMessage);
-    }
-  }, [lastJsonMessage, handleWSMessage]);
 
   // Fetch all chats
   const fetchChats = async () => {
@@ -134,6 +100,7 @@ export default function App() {
       await fetch(`${API_BASE}/chats/${chatId}`, { method: "DELETE" });
       setChats((prev) => prev.filter((c) => c.id !== chatId));
       if (selectedChatId === chatId) {
+        selectedChatIdRef.current = null;
         setSelectedChatId(null);
         setMessages([]);
       }
@@ -144,6 +111,7 @@ export default function App() {
 
   // Select a chat
   const selectChat = (chatId: string) => {
+    selectedChatIdRef.current = chatId;
     setSelectedChatId(chatId);
     setMessages([]);
     setIsLoading(false);
@@ -156,17 +124,7 @@ export default function App() {
   const handleSendMessage = (content: string) => {
     if (!selectedChatId || !isConnected) return;
 
-    // Add message optimistically
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: crypto.randomUUID(),
-        role: "user",
-        content,
-        timestamp: new Date().toISOString(),
-      },
-    ]);
-
+    // The message appears when the server echoes it, with the server's time.
     setIsLoading(true);
 
     // Send via WebSocket

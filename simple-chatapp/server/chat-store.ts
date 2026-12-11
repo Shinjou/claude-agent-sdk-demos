@@ -1,10 +1,10 @@
 import { v4 as uuidv4 } from "uuid";
-import type { Chat, ChatMessage } from "./types.js";
+import type { Chat, TimelineItem } from "./types.js";
 
 // Simple in-memory store for chats
 class ChatStore {
   private chats: Map<string, Chat> = new Map();
-  private messages: Map<string, ChatMessage[]> = new Map();
+  private messages: Map<string, TimelineItem[]> = new Map();
 
   createChat(title?: string): Chat {
     const id = uuidv4();
@@ -44,35 +44,26 @@ class ChatStore {
     return this.chats.delete(id);
   }
 
-  addMessage(chatId: string, message: Omit<ChatMessage, "id" | "chatId" | "timestamp">): ChatMessage {
+  // Append a timeline item. Returns false (and stores nothing) if the chat no
+  // longer exists, e.g. a model call finishing after its chat was deleted.
+  addItem(chatId: string, item: TimelineItem): boolean {
     const messages = this.messages.get(chatId);
-    if (!messages) {
-      throw new Error(`Chat ${chatId} not found`);
-    }
+    if (!messages) return false;
+    messages.push(item);
 
-    const newMessage: ChatMessage = {
-      id: uuidv4(),
-      chatId,
-      timestamp: new Date().toISOString(),
-      ...message,
-    };
-    messages.push(newMessage);
-
-    // Update chat's updatedAt
     const chat = this.chats.get(chatId);
     if (chat) {
-      chat.updatedAt = newMessage.timestamp;
+      chat.updatedAt = item.timestamp;
 
       // Auto-generate title from first user message if still "New Chat"
-      if (chat.title === "New Chat" && message.role === "user") {
-        chat.title = message.content.slice(0, 50) + (message.content.length > 50 ? "..." : "");
+      if (chat.title === "New Chat" && item.type === "user_message") {
+        chat.title = item.content.slice(0, 50) + (item.content.length > 50 ? "..." : "");
       }
     }
-
-    return newMessage;
+    return true;
   }
 
-  getMessages(chatId: string): ChatMessage[] {
+  getMessages(chatId: string): TimelineItem[] {
     return this.messages.get(chatId) || [];
   }
 }
